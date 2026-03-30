@@ -1,0 +1,11 @@
+{
+    "cash_cad": 600.0,
+    "cash_usd": 51.19999999999999,
+    "holdings": {
+        "AAPL": {
+            "quantity": 1,
+            "avg_cost": 248.8,
+            "currency": "USD"
+        }
+    }
+}
