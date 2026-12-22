@@ -1,7 +1,8 @@
 import sqlite3
-import os
+import math
+from contextlib import closing
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timezone
 
 class PortfolioManager:
     """Manages cash balances, stock holdings, and SQLite persistence for multiple profiles."""
@@ -16,7 +17,7 @@ class PortfolioManager:
         self.holdings = {} # format: {"AAPL": {"quantity": 10.0, "avg_cost": 150.0, "currency": "USD", "last_div_check": "..."}}
 
     def init_db(self):
-        with sqlite3.connect(self.DB_PATH) as conn:
+        with closing(sqlite3.connect(self.DB_PATH)) as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS profiles (
@@ -50,7 +51,7 @@ class PortfolioManager:
 
     def get_profiles(self):
         """Returns a list of dicts with profile id and name."""
-        with sqlite3.connect(self.DB_PATH) as conn:
+        with closing(sqlite3.connect(self.DB_PATH)) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT id, name FROM profiles")
             return [{"id": row[0], "name": row[1]} for row in cursor.fetchall()]
@@ -61,7 +62,7 @@ class PortfolioManager:
             return False, "Profile name cannot be empty."
             
         try:
-            with sqlite3.connect(self.DB_PATH) as conn:
+            with closing(sqlite3.connect(self.DB_PATH)) as conn:
                 cursor = conn.cursor()
                 cursor.execute("INSERT INTO profiles (name) VALUES (?)", (name.strip(),))
                 conn.commit()
@@ -71,7 +72,7 @@ class PortfolioManager:
 
     def load_profile(self, profile_name: str):
         """Loads a profile's data into memory."""
-        with sqlite3.connect(self.DB_PATH) as conn:
+        with closing(sqlite3.connect(self.DB_PATH)) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT id, cash_cad, cash_usd FROM profiles WHERE name=?", (profile_name,))
             row = cursor.fetchone()
@@ -88,14 +89,14 @@ class PortfolioManager:
                         "quantity": h[1],
                         "avg_cost": h[2],
                         "currency": h[3],
-                        "last_div_check": h[4] or datetime.now().isoformat()
+                        "last_div_check": h[4] or datetime.now(timezone.utc).isoformat()
                     }
                 return True
             return False
 
     def save_cash(self):
         if self.current_profile_id is None: return
-        with sqlite3.connect(self.DB_PATH) as conn:
+        with closing(sqlite3.connect(self.DB_PATH)) as conn:
             cursor = conn.cursor()
             cursor.execute("UPDATE profiles SET cash_cad=?, cash_usd=? WHERE id=?", 
                            (self.cash_cad, self.cash_usd, self.current_profile_id))
@@ -104,7 +105,7 @@ class PortfolioManager:
     def save_holding(self, ticker: str):
         if self.current_profile_id is None: return
         data = self.holdings[ticker]
-        with sqlite3.connect(self.DB_PATH) as conn:
+        with closing(sqlite3.connect(self.DB_PATH)) as conn:
             cursor = conn.cursor()
             cursor.execute("SELECT id FROM holdings WHERE profile_id=? AND ticker=?", (self.current_profile_id, ticker))
             if cursor.fetchone():
@@ -117,7 +118,7 @@ class PortfolioManager:
 
     def remove_holding(self, ticker: str):
         if self.current_profile_id is None: return
-        with sqlite3.connect(self.DB_PATH) as conn:
+        with closing(sqlite3.connect(self.DB_PATH)) as conn:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM holdings WHERE profile_id=? AND ticker=?", (self.current_profile_id, ticker))
             conn.commit()
@@ -163,6 +164,8 @@ class PortfolioManager:
             return False, "No profile loaded."
         if quantity <= 0:
             return False, "Quantity must be greater than 0."
+        if not math.isfinite(price) or price <= 0:
+            return False, "Price must be a positive number."
             
         total_cost = quantity * price
         
@@ -171,6 +174,8 @@ class PortfolioManager:
             if self.cash_cad >= total_cost:
                 self.cash_cad -= total_cost
             else:
+                if not math.isfinite(fx_cad_to_usd) or fx_cad_to_usd <= 0:
+                    return False, "Invalid CAD to USD exchange rate."
                 shortfall_cad = total_cost - self.cash_cad
                 cost_in_usd = shortfall_cad * fx_cad_to_usd
                 if self.cash_usd >= cost_in_usd:
@@ -183,6 +188,8 @@ class PortfolioManager:
             if self.cash_usd >= total_cost:
                 self.cash_usd -= total_cost
             else:
+                if not math.isfinite(fx_usd_to_cad) or fx_usd_to_cad <= 0:
+                    return False, "Invalid USD to CAD exchange rate."
                 shortfall_usd = total_cost - self.cash_usd
                 cost_in_cad = shortfall_usd * fx_usd_to_cad
                 if self.cash_cad >= cost_in_cad:
@@ -209,7 +216,7 @@ class PortfolioManager:
                 "quantity": quantity,
                 "avg_cost": price,
                 "currency": currency,
-                "last_div_check": datetime.now().isoformat()
+                "last_div_check": datetime.now(timezone.utc).isoformat()
             }
 
         self.save_holding(ticker)
@@ -220,6 +227,8 @@ class PortfolioManager:
             return False, "No profile loaded."
         if quantity <= 0:
             return False, "Quantity must be greater than 0."
+        if not math.isfinite(price) or price <= 0:
+            return False, "Price must be a positive number."
             
         if ticker not in self.holdings or self.holdings[ticker]["quantity"] < (quantity - 1e-9):
             return False, "Insufficient shares to sell."
@@ -248,26 +257,31 @@ class PortfolioManager:
         if self.current_profile_id is None: return []
         
         payout_messages = []
-        now = datetime.now()
+        now = pd.Timestamp.now(tz='UTC')
         
         for ticker, data in list(self.holdings.items()):
             try:
                 last_check = pd.to_datetime(data['last_div_check'])
+                if last_check.tzinfo is None:
+                    last_check = last_check.tz_localize('UTC')
+                else:
+                    last_check = last_check.tz_convert('UTC')
+
                 dividends = fetch_dividends_func(ticker)
-                if dividends.empty:
+                if dividends is None or dividends.empty:
                     self.holdings[ticker]['last_div_check'] = now.isoformat()
                     self.save_holding(ticker)
                     continue
                 
-                div_dates = pd.to_datetime(dividends.index)
-                if div_dates.tzinfo is not None and last_check.tzinfo is None:
-                    last_check = last_check.replace(tzinfo=div_dates.tzinfo)
-                elif div_dates.tzinfo is None and last_check.tzinfo is not None:
-                    div_dates = div_dates.tz_localize(last_check.tzinfo)
+                div_dates = pd.DatetimeIndex(pd.to_datetime(dividends.index))
+                if div_dates.tz is None:
+                    div_dates = div_dates.tz_localize('UTC')
+                else:
+                    div_dates = div_dates.tz_convert('UTC')
 
-                new_dividends = dividends[div_dates > last_check]
+                new_dividends = dividends[div_dates > last_check].dropna()
                 if not new_dividends.empty:
-                    total_div_per_share = new_dividends.sum()
+                    total_div_per_share = float(new_dividends.sum())
                     payout = total_div_per_share * data['quantity']
                     if payout > 0:
                         currency = data['currency']
