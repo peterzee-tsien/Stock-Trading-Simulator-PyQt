@@ -9,7 +9,8 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer
 from PyQt6.QtGui import QFont, QColor
-from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as FigureCanvas
+import copy
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib.dates as mdates
 import traceback
@@ -49,37 +50,70 @@ class PortfolioChartThread(QThread):
     result_ready = pyqtSignal(object) 
     def __init__(self, holdings, cash_cad, cash_usd, period):
         super().__init__()
-        self.holdings = holdings
+        self.holdings = copy.deepcopy(holdings)
         self.cash_cad = cash_cad
         self.cash_usd = cash_usd
         self.period = period
+    @staticmethod
+    def _normalize_index(index, intraday):
+        idx = pd.DatetimeIndex(index)
+        if intraday:
+            if idx.tz is not None:
+                return idx.tz_convert('UTC').tz_localize(None)
+            return idx
+        if idx.tz is not None:
+            idx = idx.tz_localize(None)
+        return idx.normalize()
     def run(self):
         try:
+            intraday = self.period in ['1d', '5d']
             df_total = pd.DataFrame()
-            fx_history = DataFetcher.get_history("CADUSD=X", self.period) 
-            usd_to_cad = 1.0 / fx_history['Close'] if not fx_history.empty else pd.Series(1.35, index=pd.date_range(end=pd.Timestamp.now(), periods=100))
+            fx_history = DataFetcher.get_history("CADUSD=X", self.period)
+            if not fx_history.empty and 'Close' in fx_history:
+                fx_close = fx_history['Close'].replace(0, np.nan).dropna()
+                if not fx_close.empty:
+                    usd_to_cad = 1.0 / fx_close
+                    usd_to_cad.index = self._normalize_index(usd_to_cad.index, intraday)
+                    usd_to_cad = usd_to_cad[~usd_to_cad.index.duplicated(keep='last')]
+                else:
+                    usd_to_cad = None
+            else:
+                usd_to_cad = None
             base_index = None
             for ticker, data in self.holdings.items():
                 hist = DataFetcher.get_history(ticker, self.period)
-                if hist.empty: continue
+                if hist.empty or 'Close' not in hist: continue
+                hist_close = hist['Close'].copy()
+                hist_close.index = self._normalize_index(hist_close.index, intraday)
+                hist_close = hist_close[~hist_close.index.duplicated(keep='last')]
                 if base_index is None:
-                    base_index = hist.index
+                    base_index = hist_close.index
                     df_total = pd.DataFrame(index=base_index)
                     df_total['Total_CAD'] = 0.0
                     df_total['Total_USD'] = 0.0
-                hist = hist.reindex(base_index).ffill().bfill()
-                value = hist['Close'] * data['quantity']
-                aligned_fx = usd_to_cad.reindex(base_index).ffill().bfill()
+                aligned_close = hist_close.reindex(base_index).ffill().bfill()
+                value = aligned_close * data['quantity']
+                if usd_to_cad is not None:
+                    aligned_fx = usd_to_cad.reindex(base_index).ffill().bfill()
+                    if aligned_fx.isna().all():
+                        aligned_fx = pd.Series(1.35, index=base_index)
+                else:
+                    aligned_fx = pd.Series(1.35, index=base_index)
                 if data['currency'] == "CAD":
                     df_total['Total_CAD'] += value
-                    df_total['Total_USD'] += value * (1 / aligned_fx)
+                    df_total['Total_USD'] += value / aligned_fx
                 else:
                     df_total['Total_USD'] += value
                     df_total['Total_CAD'] += value * aligned_fx
             if base_index is not None:
-                aligned_fx = usd_to_cad.reindex(base_index).ffill().bfill()
+                if usd_to_cad is not None:
+                    aligned_fx = usd_to_cad.reindex(base_index).ffill().bfill()
+                    if aligned_fx.isna().all():
+                        aligned_fx = pd.Series(1.35, index=base_index)
+                else:
+                    aligned_fx = pd.Series(1.35, index=base_index)
                 df_total['Total_CAD'] += self.cash_cad + (self.cash_usd * aligned_fx)
-                df_total['Total_USD'] += self.cash_usd + (self.cash_cad * (1 / aligned_fx))
+                df_total['Total_USD'] += self.cash_usd + (self.cash_cad / aligned_fx)
                 self.result_ready.emit(df_total)
             else:
                 self.result_ready.emit(None)
@@ -101,16 +135,18 @@ class RefreshPortfolioThread(QThread):
             self.result_ready.emit({})
 
 class DividendThread(QThread):
-    result_ready = pyqtSignal(list)
-    def __init__(self, portfolio):
+    result_ready = pyqtSignal(dict)
+    def __init__(self, tickers):
         super().__init__()
-        self.portfolio = portfolio
+        self.tickers = list(tickers)
     def run(self):
-        try:
-            messages = self.portfolio.process_dividends(DataFetcher.get_dividends)
-            self.result_ready.emit(messages)
-        except Exception:
-            self.result_ready.emit([])
+        dividends_map = {}
+        for ticker in self.tickers:
+            try:
+                dividends_map[ticker] = DataFetcher.get_dividends(ticker)
+            except Exception:
+                continue
+        self.result_ready.emit(dividends_map)
 
 class ForexThread(QThread):
     result_ready = pyqtSignal(float, float) 
@@ -118,9 +154,10 @@ class ForexThread(QThread):
         try:
             cad_usd = DataFetcher.get_exchange_rate("CADUSD=X")
             usd_cad = DataFetcher.get_exchange_rate("USDCAD=X")
-            self.result_ready.emit(cad_usd, usd_cad)
+            if cad_usd is not None and usd_cad is not None:
+                self.result_ready.emit(cad_usd, usd_cad)
         except Exception:
-            self.result_ready.emit(0.74, 1.35)
+            pass
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -132,6 +169,7 @@ class MainWindow(QMainWindow):
         self.current_stock_info = None
         self.current_history = None
         self.portfolio_history = None
+        self.latest_prices = {}
         self.chart_mode = "stock"
         self.current_period = "1y"
         self.display_currency = "CAD"
@@ -304,13 +342,18 @@ class MainWindow(QMainWindow):
     def create_new_profile(self):
         name, ok = QInputDialog.getText(self, "New Profile", "Name:")
         if ok and name:
-            if self.portfolio.create_profile(name)[0]:
+            clean_name = name.strip()
+            success, msg = self.portfolio.create_profile(clean_name)
+            if success:
                 self.load_profiles_into_ui()
-                self.combo_profile.setCurrentText(name)
+                self.combo_profile.setCurrentText(clean_name)
+            else:
+                QMessageBox.warning(self, "Profile Error", msg)
 
     def on_profile_changed(self, name):
         if not name: return
         self.portfolio.load_profile(name)
+        self.latest_prices = {}
         self.refresh_portfolio_ui(); self.check_dividends()
 
     def update_fx_rates(self):
@@ -327,29 +370,22 @@ class MainWindow(QMainWindow):
         worker.result_ready.connect(self.on_auto_refresh_finished); worker.start()
 
     def on_auto_refresh_finished(self, prices):
-        total_cad = self.portfolio.cash_cad; total_usd = self.portfolio.cash_usd
-        for i in range(self.table_holdings.rowCount()):
-            ticker = self.table_holdings.item(i, 0).text()
-            qty = float(self.table_holdings.item(i, 1).text())
-            avg_cost = float(self.table_holdings.item(i, 2).text().replace("$", ""))
-            curr = self.table_holdings.item(i, 5).text()
-            price = prices.get(ticker, avg_cost); mkt_val = qty * price
-            gain = ((price - avg_cost) / avg_cost * 100) if avg_cost > 0 else 0
-            self.table_holdings.setItem(i, 3, QTableWidgetItem(f"${mkt_val:,.2f}"))
-            item_gain = QTableWidgetItem(f"{gain:+.2f}%")
-            item_gain.setForeground(QColor("#00C805" if gain >= 0 else "#FF5000"))
-            self.table_holdings.setItem(i, 4, item_gain)
-            if curr == 'CAD': total_cad += mkt_val
-            else: total_usd += mkt_val
-        val = total_cad + (total_usd * self.usd_to_cad_rate) if self.display_currency == "CAD" else total_usd + (total_cad * self.cad_to_usd_rate)
-        self.lbl_total_value.setText(f"${val:,.2f} {self.display_currency}")
+        for ticker, price in prices.items():
+            if price is not None and np.isfinite(price):
+                self.latest_prices[ticker] = float(price)
+        self.refresh_portfolio_ui()
 
     def check_dividends(self):
-        if self.portfolio.current_profile_id and self.portfolio.holdings:
-            worker = self.track_thread(DividendThread(self.portfolio))
+        if self.portfolio.current_profile_id is not None and self.portfolio.holdings:
+            worker = self.track_thread(DividendThread(self.portfolio.holdings.keys()))
             worker.result_ready.connect(self.on_dividends_processed); worker.start()
-    def on_dividends_processed(self, msgs):
-        if msgs: self.refresh_portfolio_ui(); QMessageBox.information(self, "Dividends", "\n".join(msgs))
+    def on_dividends_processed(self, dividends_map):
+        if not dividends_map:
+            return
+        msgs = self.portfolio.process_dividends(lambda tk: dividends_map.get(tk, pd.Series(dtype=float)))
+        if msgs:
+            self.refresh_portfolio_ui()
+            QMessageBox.information(self, "Dividends", "\n".join(msgs))
 
     def refresh_portfolio_ui(self):
         if self.portfolio.current_profile_id is None: return
@@ -358,47 +394,82 @@ class MainWindow(QMainWindow):
         self.table_holdings.setRowCount(0)
         total_cad = self.portfolio.cash_cad; total_usd = self.portfolio.cash_usd
         for i, (tk, d) in enumerate(self.portfolio.holdings.items()):
+            avg_cost = d['avg_cost']
+            qty = d['quantity']
+            price = self.latest_prices.get(tk, avg_cost)
+            if price is None or not np.isfinite(price):
+                price = avg_cost
+            mkt_val = qty * price
+            gain = ((price - avg_cost) / avg_cost * 100) if avg_cost > 0 else 0.0
             self.table_holdings.insertRow(i)
             self.table_holdings.setItem(i, 0, QTableWidgetItem(tk))
-            self.table_holdings.setItem(i, 1, QTableWidgetItem(f"{d['quantity']:.4f}"))
-            self.table_holdings.setItem(i, 2, QTableWidgetItem(f"${d['avg_cost']:.2f}"))
-            self.table_holdings.setItem(i, 3, QTableWidgetItem(f"${d['quantity']*d['avg_cost']:.2f}"))
-            self.table_holdings.setItem(i, 4, QTableWidgetItem("0.00%"))
+            self.table_holdings.setItem(i, 1, QTableWidgetItem(f"{qty:.4f}"))
+            self.table_holdings.setItem(i, 2, QTableWidgetItem(f"${avg_cost:,.2f}"))
+            self.table_holdings.setItem(i, 3, QTableWidgetItem(f"${mkt_val:,.2f}"))
+            item_gain = QTableWidgetItem(f"{gain:+.2f}%")
+            item_gain.setForeground(QColor("#00C805" if gain >= 0 else "#FF5000"))
+            self.table_holdings.setItem(i, 4, item_gain)
             self.table_holdings.setItem(i, 5, QTableWidgetItem(d['currency']))
-            if d['currency'] == 'CAD': total_cad += d['quantity']*d['avg_cost']
-            else: total_usd += d['quantity']*d['avg_cost']
+            if d['currency'] == 'CAD': total_cad += mkt_val
+            else: total_usd += mkt_val
         val = total_cad + (total_usd * self.usd_to_cad_rate) if self.display_currency == "CAD" else total_usd + (total_cad * self.cad_to_usd_rate)
         self.lbl_total_value.setText(f"${val:,.2f} {self.display_currency}")
 
-    def change_display_currency(self, t): self.display_currency = t; self.refresh_portfolio_ui()
+    def change_display_currency(self, t):
+        self.display_currency = t
+        self.refresh_portfolio_ui()
+        if self.chart_mode == "portfolio":
+            self.draw_portfolio_chart()
     def handle_deposit(self):
-        if self.portfolio.deposit(self.spin_cash_op.value(), self.combo_cash_curr.currentText())[0]: self.refresh_portfolio_ui(); self.spin_cash_op.setValue(0)
+        success, msg = self.portfolio.deposit(self.spin_cash_op.value(), self.combo_cash_curr.currentText())
+        if success:
+            self.refresh_portfolio_ui(); self.spin_cash_op.setValue(0)
+        else:
+            QMessageBox.warning(self, "Deposit Error", msg)
     def handle_withdraw(self):
-        if self.portfolio.withdraw(self.spin_cash_op.value(), self.combo_cash_curr.currentText())[0]: self.refresh_portfolio_ui(); self.spin_cash_op.setValue(0)
+        success, msg = self.portfolio.withdraw(self.spin_cash_op.value(), self.combo_cash_curr.currentText())
+        if success:
+            self.refresh_portfolio_ui(); self.spin_cash_op.setValue(0)
+        else:
+            QMessageBox.warning(self, "Withdraw Error", msg)
     def on_holding_double_click(self, r, c):
         it = self.table_holdings.item(r, 0)
         if it: self.ticker_input.setText(it.text()); self.search_stock()
 
     def search_stock(self):
         tk = self.ticker_input.text().strip().upper()
-        if tk and self.portfolio.current_profile_id:
-            self.search_btn.setEnabled(False); self.chart_mode = "stock"
-            worker = self.track_thread(StockInfoThread(tk))
-            worker.result_ready.connect(self.on_info_fetched); worker.start()
-            self.load_chart(tk, self.current_period)
+        if not tk:
+            return
+        if self.portfolio.current_profile_id is None:
+            QMessageBox.information(self, "No Profile", "Please create or select a profile first.")
+            return
+        self.search_btn.setEnabled(False); self.chart_mode = "stock"
+        worker = self.track_thread(StockInfoThread(tk))
+        worker.result_ready.connect(self.on_info_fetched); worker.start()
+        self.load_chart(tk, self.current_period)
 
     def on_info_fetched(self, info, err):
         self.search_btn.setEnabled(True)
-        if err: QMessageBox.warning(self, "Error", err); return
+        if err or not info:
+            QMessageBox.warning(self, "Error", err or "Invalid Ticker or No Data Found")
+            return
         self.current_stock_info = info; self.trade_group.setEnabled(True)
         self.lbl_stock_name.setText(f"{info['name']} ({info['symbol']})")
-        pt = f"Price: ${info['current_price']:.2f} {info['currency']}"
-        if info.get('ext_price'): pt += f" ({info['ext_label']}: ${info['ext_price']:.2f})"
+        current_price = info.get('current_price') or 0
+        pt = f"Price: ${current_price:.2f} {info['currency']}"
+        if info.get('ext_price') is not None: pt += f" ({info['ext_label']}: ${info['ext_price']:.2f})"
         self.lbl_stock_price.setText(pt); self.fundamentals_group.show()
-        mc = info.get('market_cap', 0); mc_s = f"${mc/1e12:.1f}T" if mc > 1e12 else f"${mc/1e9:.1f}B" if mc > 1e9 else f"${mc/1e6:.1f}M"
-        self.lbl_mkt_cap.setText(f"Cap: {mc_s}"); self.lbl_pe.setText(f"PE: {info.get('pe_ratio', 'N/A')}")
-        self.lbl_eps.setText(f"EPS: ${info.get('eps', 0):.2f}"); self.lbl_div_yield.setText(f"Div: {info.get('div_yield', 0)*100:.2f}%")
-        self.lbl_52w_range.setText(f"52W: ${info.get('fifty_two_week_low', 0):.2f} - ${info.get('fifty_two_week_high', 0):.2f}")
+        mc = info.get('market_cap') or 0
+        mc_s = f"${mc/1e12:.1f}T" if mc > 1e12 else f"${mc/1e9:.1f}B" if mc > 1e9 else f"${mc/1e6:.1f}M" if mc > 0 else "N/A"
+        pe = info.get('pe_ratio')
+        pe_s = f"{pe:.2f}" if isinstance(pe, (int, float)) and np.isfinite(pe) else "N/A"
+        eps = info.get('eps') or 0
+        div_yield = info.get('div_yield') or 0
+        low_52w = info.get('fifty_two_week_low') or 0
+        high_52w = info.get('fifty_two_week_high') or 0
+        self.lbl_mkt_cap.setText(f"Cap: {mc_s}"); self.lbl_pe.setText(f"PE: {pe_s}")
+        self.lbl_eps.setText(f"EPS: ${eps:.2f}"); self.lbl_div_yield.setText(f"Div: {div_yield*100:.2f}%")
+        self.lbl_52w_range.setText(f"52W: ${low_52w:.2f} - ${high_52w:.2f}")
         self.update_trade_preview()
 
     def update_trade_preview(self):
@@ -408,10 +479,30 @@ class MainWindow(QMainWindow):
 
     def handle_buy(self):
         if self.current_stock_info:
-            if self.portfolio.buy_stock(self.current_stock_info['symbol'], self.spin_qty.value(), self.current_stock_info['current_price'], self.current_stock_info['currency'], self.cad_to_usd_rate, self.usd_to_cad_rate)[0]: self.refresh_portfolio_ui()
+            success, msg = self.portfolio.buy_stock(
+                self.current_stock_info['symbol'],
+                self.spin_qty.value(),
+                self.current_stock_info['current_price'],
+                self.current_stock_info['currency'],
+                self.cad_to_usd_rate,
+                self.usd_to_cad_rate
+            )
+            if success:
+                self.latest_prices[self.current_stock_info['symbol']] = self.current_stock_info['current_price']
+                self.refresh_portfolio_ui()
+            else:
+                QMessageBox.warning(self, "Buy Error", msg)
     def handle_sell(self):
         if self.current_stock_info:
-            if self.portfolio.sell_stock(self.current_stock_info['symbol'], self.spin_qty.value(), self.current_stock_info['current_price'])[0]: self.refresh_portfolio_ui()
+            success, msg = self.portfolio.sell_stock(
+                self.current_stock_info['symbol'],
+                self.spin_qty.value(),
+                self.current_stock_info['current_price']
+            )
+            if success:
+                self.refresh_portfolio_ui()
+            else:
+                QMessageBox.warning(self, "Sell Error", msg)
 
     def load_chart(self, tk, p):
         worker = self.track_thread(ChartThread(tk, p))
@@ -423,10 +514,19 @@ class MainWindow(QMainWindow):
         if self.chart_mode == "stock" and self.current_stock_info: self.load_chart(self.current_stock_info['symbol'], p)
         elif self.chart_mode == "portfolio": self.load_portfolio_chart()
 
+    def _create_annot(self):
+        self.annot = self.ax.annotate(
+            "", xy=(0, 0), xytext=(20, 20), textcoords="offset points",
+            bbox=dict(boxstyle="round", fc="white"),
+            arrowprops=dict(arrowstyle="->")
+        )
+        self.annot.set_visible(False)
+
     def draw_stock_chart(self):
         if self.current_history is None or self.current_history.empty or self.current_stock_info is None: return
         self.ax.clear(); self.ax.plot(self.current_history.index, self.current_history['Close'], color='#1A1A1A')
-        self.ax.set_title(f"{self.current_stock_info['symbol']} - {self.current_period.upper()}"); self.format_xaxis(); self.canvas.draw()
+        self.ax.set_title(f"{self.current_stock_info['symbol']} - {self.current_period.upper()}")
+        self._create_annot(); self.format_xaxis(); self.canvas.draw()
 
     def load_portfolio_chart(self):
         self.chart_mode = "portfolio"
@@ -438,19 +538,34 @@ class MainWindow(QMainWindow):
         if self.portfolio_history is None or self.portfolio_history.empty: return
         self.ax.clear(); col = 'Total_CAD' if self.display_currency == "CAD" else 'Total_USD'
         self.ax.plot(self.portfolio_history.index, self.portfolio_history[col], color='#00C805')
-        self.ax.set_title(f"Portfolio Value ({self.display_currency})"); self.format_xaxis(); self.canvas.draw()
+        self.ax.set_title(f"Portfolio Value ({self.display_currency})")
+        self._create_annot(); self.format_xaxis(); self.canvas.draw()
 
     def format_xaxis(self):
-        self.ax.xaxis.set_major_formatter(mdates.DateFormatter('%b %d' if self.current_period in ['1mo','3mo'] else '%b %Y'))
+        if self.current_period == '1d':
+            fmt = '%H:%M'
+        elif self.current_period == '5d':
+            fmt = '%b %d %H:%M'
+        elif self.current_period in ['1mo', '3mo']:
+            fmt = '%b %d'
+        else:
+            fmt = '%b %Y'
+        self.ax.xaxis.set_major_formatter(mdates.DateFormatter(fmt))
         self.figure.autofmt_xdate()
     def hover(self, event):
-        if event.inaxes == self.ax:
+        if event.inaxes == self.ax and event.xdata is not None:
             df = self.current_history if self.chart_mode == "stock" else self.portfolio_history
             if df is None or df.empty: return
             x_data = mdates.date2num(df.index)
             idx = (np.abs(x_data - event.xdata)).argmin()
-            self.annot.xy = (x_data[idx], df.iloc[idx]['Close' if self.chart_mode=="stock" else ('Total_CAD' if self.display_currency=="CAD" else 'Total_USD')])
-            self.annot.set_text(f"{df.index[idx].strftime('%Y-%m-%d')}\n${self.annot.xy[1]:,.2f}")
+            col = 'Close' if self.chart_mode == "stock" else ('Total_CAD' if self.display_currency == "CAD" else 'Total_USD')
+            y_val = df.iloc[idx][col]
+            if pd.isna(y_val):
+                self.annot.set_visible(False); self.canvas.draw_idle()
+                return
+            self.annot.xy = (x_data[idx], y_val)
+            date_fmt = '%Y-%m-%d %H:%M' if self.current_period in ['1d', '5d'] else '%Y-%m-%d'
+            self.annot.set_text(f"{df.index[idx].strftime(date_fmt)}\n${y_val:,.2f}")
             self.annot.set_visible(True); self.canvas.draw_idle()
         else: self.annot.set_visible(False); self.canvas.draw_idle()
 

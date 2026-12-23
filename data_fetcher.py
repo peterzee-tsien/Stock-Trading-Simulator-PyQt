@@ -34,7 +34,7 @@ class DataFetcher:
             ticker = yf.Ticker(ticker_symbol)
             info = ticker.info
             
-            if not info or 'shortName' not in info:
+            if not info or ('shortName' not in info and 'longName' not in info):
                 return None, "Invalid Ticker or No Data Found"
             
             currency = info.get("currency", "USD")
@@ -44,7 +44,7 @@ class DataFetcher:
                 currency = "USD"
 
             # Check for extended market prices
-            regular_price = info.get("regularMarketPrice", info.get("currentPrice", 0))
+            regular_price = info.get("regularMarketPrice") or info.get("currentPrice") or 0
             pre_price = info.get("preMarketPrice")
             post_price = info.get("postMarketPrice")
             
@@ -61,24 +61,29 @@ class DataFetcher:
                 ext_label = "Pre-market"
 
             current_price = regular_price
-            if current_price == 0:
+            if not current_price or pd.isna(current_price):
                 hist = ticker.history(period="1d")
-                if not hist.empty:
-                    current_price = hist['Close'].iloc[-1]
+                if not hist.empty and 'Close' in hist:
+                    closes = hist['Close'].dropna()
+                    if not closes.empty:
+                        current_price = float(closes.iloc[-1])
+
+            if not current_price or pd.isna(current_price) or current_price <= 0:
+                return None, "Unable to determine current price"
 
             return {
-                "name": info.get("shortName", ticker_symbol),
-                "current_price": current_price,
-                "ext_price": ext_price,
+                "name": info.get("shortName") or info.get("longName") or ticker_symbol,
+                "current_price": float(current_price),
+                "ext_price": float(ext_price) if ext_price is not None else None,
                 "ext_label": ext_label,
                 "currency": currency,
                 "symbol": ticker_symbol.upper(),
-                "market_cap": info.get("marketCap", 0),
-                "pe_ratio": info.get("trailingPE", 0),
-                "eps": info.get("trailingEps", 0),
-                "div_yield": info.get("dividendYield", 0),
-                "fifty_two_week_low": info.get("fiftyTwoWeekLow", 0),
-                "fifty_two_week_high": info.get("fiftyTwoWeekHigh", 0)
+                "market_cap": info.get("marketCap") or 0,
+                "pe_ratio": info.get("trailingPE"),
+                "eps": info.get("trailingEps") or 0,
+                "div_yield": info.get("dividendYield") or 0,
+                "fifty_two_week_low": info.get("fiftyTwoWeekLow") or 0,
+                "fifty_two_week_high": info.get("fiftyTwoWeekHigh") or 0
             }, None
 
         except Exception as e:
@@ -89,16 +94,21 @@ class DataFetcher:
         """Fetches the latest exchange rate. 
         CADUSD=X -> 1 CAD in USD
         USDCAD=X -> 1 USD in CAD
+        Returns None if the rate cannot be fetched.
         """
         try:
             ticker = yf.Ticker(pair)
             hist = ticker.history(period="1d")
-            if not hist.empty:
-                return hist['Close'].iloc[-1]
-            return 1.0 # Fallback
+            if not hist.empty and 'Close' in hist:
+                closes = hist['Close'].dropna()
+                if not closes.empty:
+                    rate = float(closes.iloc[-1])
+                    if rate > 0:
+                        return rate
+            return None
         except Exception as e:
             print(f"Error fetching forex {pair}: {e}")
-            return 1.0 # Fallback
+            return None
 
     @staticmethod
     def get_batch_prices(tickers: list):
@@ -108,14 +118,23 @@ class DataFetcher:
         try:
             # yf.download is much faster and counts as fewer requests than individual Ticker objects
             data = yf.download(tickers, period="1d", interval="1m", progress=False, group_by='ticker')
+            if data is None or data.empty:
+                return {}
             prices = {}
+            is_multi = isinstance(data.columns, pd.MultiIndex)
             for ticker in tickers:
                 try:
-                    if len(tickers) == 1:
-                        # yfinance returns a different structure for a single ticker
-                        prices[ticker] = data['Close'].iloc[-1]
+                    if is_multi:
+                        if ticker not in data.columns.get_level_values(0):
+                            continue
+                        series = data[ticker]['Close']
                     else:
-                        prices[ticker] = data[ticker]['Close'].iloc[-1]
+                        series = data['Close']
+                    closes = series.dropna()
+                    if not closes.empty:
+                        price = float(closes.iloc[-1])
+                        if price > 0:
+                            prices[ticker] = price
                 except Exception:
                     continue
             return prices
